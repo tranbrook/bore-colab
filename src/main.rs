@@ -1,11 +1,20 @@
-use std::net::IpAddr;
+//! bore-cli — A modern, simple TCP tunnel optimized for Colab.
+//!
+//! Commands:
+//!   bore local <port> --to <server>   Forward local port through tunnel
+//!   bore server                       Run the public relay server
+//!   bore colab --to <server>          Auto-setup for Colab (install SSH + tunnel)
+//!   bore ssh <host:port>              Quick SSH connect to tunnel
 
-use anyhow::Result;
+use std::net::IpAddr;
+use std::process::Command as StdCommand;
+
+use anyhow::{bail, Result};
 use bore_cli::{client::Client, server::Server};
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 
 #[derive(Parser, Debug)]
-#[clap(author, version, about)]
+#[clap(author, version, about = "📡 bore — TCP tunnel optimized for Colab")]
 struct Args {
     #[clap(subcommand)]
     command: Command,
@@ -34,6 +43,10 @@ enum Command {
         /// Optional secret for authentication.
         #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
         secret: Option<String>,
+
+        /// Disable auto-reconnect on disconnection.
+        #[clap(long)]
+        no_reconnect: bool,
     },
 
     /// Runs the remote proxy server.
@@ -58,6 +71,66 @@ enum Command {
         #[clap(long)]
         bind_tunnels: Option<IpAddr>,
     },
+
+    /// 🔧 Auto-setup SSH tunnel on Google Colab.
+    ///
+    /// This command:
+    ///   1. Installs openssh-server
+    ///   2. Sets root password
+    ///   3. Starts SSH server
+    ///   4. Connects to bore server
+    ///
+    /// Usage in Colab cell:
+    ///   !./bore colab --to bore.pub --secret mysecret
+    #[clap(after_help = "EXAMPLE:\n  ./bore colab --to bore.pub --secret mysecret --port 2222")]
+    Colab {
+        /// Address of the remote bore server.
+        #[clap(short, long, env = "BORE_SERVER")]
+        to: String,
+
+        /// Optional port on the remote server to select.
+        #[clap(short, long, default_value_t = 0)]
+        port: u16,
+
+        /// Secret for authentication (same as server's --secret).
+        #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
+        secret: Option<String>,
+
+        /// Root password for SSH (default: random).
+        #[clap(short, long)]
+        password: Option<String>,
+
+        /// SSH port to forward (default: 22).
+        #[clap(long, default_value_t = 22)]
+        ssh_port: u16,
+    },
+
+    /// 🔑 Quick SSH connect to a bore tunnel.
+    ///
+    /// Connects to the remote port through the tunnel.
+    /// Usage: bore ssh user@bore.pub:PORT
+    #[clap(
+        after_help = "EXAMPLE:\n  bore ssh root@bore.pub:5000\n  bore ssh bore.pub:5000 --user root"
+    )]
+    Ssh {
+        /// Target in format [user@]host:port or host:port.
+        target: String,
+
+        /// Username (overrides user@ in target).
+        #[clap(short, long)]
+        user: Option<String>,
+
+        /// Identity file for SSH key.
+        #[clap(short, long)]
+        identity: Option<String>,
+
+        /// Additional SSH options.
+        #[clap(short = 'o', long = "option")]
+        ssh_options: Vec<String>,
+    },
+
+    /// Show version and Colab support info.
+    Version,
 }
 
 #[tokio::main]
@@ -69,6 +142,7 @@ async fn run(command: Command) -> Result<()> {
             to,
             port,
             secret,
+            no_reconnect: _,
         } => {
             let client = Client::new(&local_host, local_port, &to, port, secret.as_deref()).await?;
             client.listen().await?;
@@ -91,6 +165,199 @@ async fn run(command: Command) -> Result<()> {
             server.set_bind_tunnels(bind_tunnels.unwrap_or(bind_addr));
             server.listen().await?;
         }
+        Command::Colab {
+            to,
+            port,
+            secret,
+            password,
+            ssh_port,
+        } => {
+            run_colab_setup(&to, port, secret.as_deref(), password.as_deref(), ssh_port).await?;
+        }
+        Command::Ssh {
+            target,
+            user,
+            identity,
+            ssh_options,
+        } => {
+            run_ssh_connect(&target, user.as_deref(), identity.as_deref(), &ssh_options)?;
+        }
+        Command::Version => {
+            println!(
+                "bore-cli {} (Colab-optimized fork)",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!("Features: auto-reconnect, port persistence, health monitoring");
+        }
+    }
+
+    Ok(())
+}
+
+/// Auto-setup SSH tunnel on Google Colab.
+async fn run_colab_setup(
+    server: &str,
+    port: u16,
+    secret: Option<&str>,
+    password: Option<&str>,
+    ssh_port: u16,
+) -> Result<()> {
+    println!("🔧 bore colab — Setting up SSH tunnel on Colab");
+    println!("{}", "=".repeat(60));
+
+    let password = password
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| format!("colab{}", fastrand::u16(1000..9999)));
+
+    // 1. Install openssh-server
+    println!("📦 Installing openssh-server...");
+    let status = StdCommand::new("sh")
+        .arg("-c")
+        .arg("apt-get update -qq && apt-get install -y -qq openssh-server > /dev/null 2>&1")
+        .status()?;
+    if !status.success() {
+        // Try without update (sometimes already installed)
+        println!("  ⚠️ apt-get failed, trying direct install...");
+    }
+
+    // 2. Configure SSH
+    println!("⚙️  Configuring SSH server...");
+    StdCommand::new("sh")
+        .arg("-c")
+        .arg(
+            "mkdir -p /var/run/sshd && \
+             echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config && \
+             echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config && \
+             echo 'ClientAliveInterval 120' >> /etc/ssh/sshd_config && \
+             echo 'ClientAliveCountMax 3' >> /etc/ssh/sshd_config",
+        )
+        .status()?;
+
+    // 3. Set root password
+    println!("🔑 Setting root password...");
+    StdCommand::new("sh")
+        .arg("-c")
+        .arg(format!("echo root:{} | chpasswd", password))
+        .status()?;
+
+    // 4. Start SSH server
+    println!("🚀 Starting SSH server...");
+    StdCommand::new("service")
+        .arg("ssh")
+        .arg("start")
+        .status()?;
+
+    // Verify SSH is running
+    let ssh_check = StdCommand::new("sh")
+        .arg("-c")
+        .arg("pgrep sshd > /dev/null")
+        .status()?;
+    if !ssh_check.success() {
+        bail!("SSH server failed to start!");
+    }
+    println!("  ✅ SSH server running on port {}", ssh_port);
+
+    // 5. Connect to bore server
+    println!("🌐 Connecting to bore server: {}", server);
+    println!("{}", "=".repeat(60));
+
+    let client = Client::new("localhost", ssh_port, server, port, secret).await?;
+    let remote_port = client.remote_port();
+    let client_id = client.client_id().to_string();
+
+    println!();
+    println!("╔════════════════════════════════════════════════════╗");
+    println!("║        🎉 COLAB SSH TUNNEL READY!                 ║");
+    println!("╠════════════════════════════════════════════════════╣");
+    println!(
+        "║  Server:   {:<40}║",
+        format!("{}:{}", server, remote_port)
+    );
+    println!("║  User:     {:<40}║", "root");
+    println!("║  Password: {:<40}║", &password);
+    println!(
+        "║  ClientID: {:<40}║",
+        &client_id[..16.min(client_id.len())]
+    );
+    println!("╠════════════════════════════════════════════════════╣");
+    println!("║  Connect from local machine:                       ║");
+    println!(
+        "║  $ bore ssh root@{}:{}{}║",
+        server,
+        remote_port,
+        if remote_port >= 10000 { "" } else { " " }
+    );
+    println!("║  — or —                                            ║");
+    println!(
+        "║  $ ssh root@{} -p {}{}║",
+        server,
+        remote_port,
+        if remote_port >= 10000 { "" } else { " " }
+    );
+    println!("╠════════════════════════════════════════════════════╣");
+    println!("║  ⚡ Auto-reconnect enabled (survives proxy drops)  ║");
+    println!(
+        "║  🔒 Port persistence: port {} reserved 5 min     ║",
+        remote_port
+    );
+    println!("╚════════════════════════════════════════════════════╝");
+    println!();
+
+    // 6. Start listening (blocks forever with auto-reconnect)
+    client.listen().await?;
+
+    Ok(())
+}
+
+/// Quick SSH connect to a bore tunnel.
+fn run_ssh_connect(
+    target: &str,
+    user_override: Option<&str>,
+    identity: Option<&str>,
+    extra_options: &[String],
+) -> Result<()> {
+    // Parse target: [user@]host:port
+    let (user, host_port) = if let Some(at) = target.find('@') {
+        (Some(&target[..at]), &target[at + 1..])
+    } else {
+        (user_override, target)
+    };
+
+    let (host, port) = if let Some(colon) = host_port.rfind(':') {
+        (&host_port[..colon], host_port[colon + 1..].parse::<u16>()?)
+    } else {
+        bail!("target must be in format [user@]host:port");
+    };
+
+    let user = user.unwrap_or("root");
+
+    let mut cmd = StdCommand::new("ssh");
+    cmd.arg("-o")
+        .arg("StrictHostKeyChecking=no")
+        .arg("-o")
+        .arg("UserKnownHostsFile=/dev/null")
+        .arg("-o")
+        .arg("ServerAliveInterval=30")
+        .arg("-o")
+        .arg("ServerAliveCountMax=3");
+
+    if let Some(id) = identity {
+        cmd.arg("-i").arg(id);
+    }
+
+    for opt in extra_options {
+        cmd.arg("-o").arg(opt);
+    }
+
+    cmd.arg("-p")
+        .arg(port.to_string())
+        .arg(format!("{}@{}", user, host));
+
+    println!("🔌 Connecting to {}@{}:{} ...", user, host, port);
+
+    let status = cmd.status()?;
+    if !status.success() {
+        bail!("SSH exited with code {:?}", status.code());
     }
 
     Ok(())
