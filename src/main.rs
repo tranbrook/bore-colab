@@ -10,7 +10,7 @@ use std::net::IpAddr;
 use std::process::Command as StdCommand;
 
 use anyhow::{bail, Result};
-use bore_cli::{client::Client, server::Server};
+use bore_cli::{client::Client, server::Server, shared::CONTROL_PORT};
 use clap::{error::ErrorKind, CommandFactory, Parser, Subcommand};
 
 #[derive(Parser, Debug)]
@@ -40,6 +40,10 @@ enum Command {
         #[clap(short, long, default_value_t = 0)]
         port: u16,
 
+        /// Remote server control port (default: 7835).
+        #[clap(long, default_value_t = CONTROL_PORT)]
+        server_port: u16,
+
         /// Optional secret for authentication.
         #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
         secret: Option<String>,
@@ -51,6 +55,10 @@ enum Command {
 
     /// Runs the remote proxy server.
     Server {
+        /// TCP port for control connections.
+        #[clap(short, long, default_value_t = CONTROL_PORT, env = "BORE_PORT")]
+        port: u16,
+
         /// Minimum accepted TCP port number.
         #[clap(long, default_value_t = 1024, env = "BORE_MIN_PORT")]
         min_port: u16,
@@ -91,6 +99,10 @@ enum Command {
         /// Optional port on the remote server to select.
         #[clap(short, long, default_value_t = 0)]
         port: u16,
+
+        /// Remote server control port (default: 7835).
+        #[clap(long, default_value_t = CONTROL_PORT)]
+        server_port: u16,
 
         /// Secret for authentication (same as server's --secret).
         #[clap(short, long, env = "BORE_SECRET", hide_env_values = true)]
@@ -141,13 +153,23 @@ async fn run(command: Command) -> Result<()> {
             local_port,
             to,
             port,
+            server_port,
             secret,
             no_reconnect: _,
         } => {
-            let client = Client::new(&local_host, local_port, &to, port, secret.as_deref()).await?;
+            let client = Client::new(
+                &local_host,
+                local_port,
+                &to,
+                port,
+                secret.as_deref(),
+                server_port,
+            )
+            .await?;
             client.listen().await?;
         }
         Command::Server {
+            port,
             min_port,
             max_port,
             secret,
@@ -163,16 +185,25 @@ async fn run(command: Command) -> Result<()> {
             let mut server = Server::new(port_range, secret.as_deref());
             server.set_bind_addr(bind_addr);
             server.set_bind_tunnels(bind_tunnels.unwrap_or(bind_addr));
-            server.listen().await?;
+            server.listen(port).await?;
         }
         Command::Colab {
             to,
             port,
+            server_port,
             secret,
             password,
             ssh_port,
         } => {
-            run_colab_setup(&to, port, secret.as_deref(), password.as_deref(), ssh_port).await?;
+            run_colab_setup(
+                &to,
+                port,
+                server_port,
+                secret.as_deref(),
+                password.as_deref(),
+                ssh_port,
+            )
+            .await?;
         }
         Command::Ssh {
             target,
@@ -198,6 +229,7 @@ async fn run(command: Command) -> Result<()> {
 async fn run_colab_setup(
     server: &str,
     port: u16,
+    server_port: u16,
     secret: Option<&str>,
     password: Option<&str>,
     ssh_port: u16,
@@ -261,7 +293,7 @@ async fn run_colab_setup(
     println!("🌐 Connecting to bore server: {}", server);
     println!("{}", "=".repeat(60));
 
-    let client = Client::new("localhost", ssh_port, server, port, secret).await?;
+    let client = Client::new("localhost", ssh_port, server, port, secret, server_port).await?;
     let remote_port = client.remote_port();
     let client_id = client.client_id().to_string();
 

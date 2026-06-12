@@ -21,8 +21,7 @@ use uuid::Uuid;
 
 use crate::auth::Authenticator;
 use crate::shared::{
-    ClientMessage, Delimited, HelloExtParams, HelloParams, ServerMessage, CONTROL_PORT,
-    PORT_RESERVATION_TTL,
+    ClientMessage, Delimited, HelloExtParams, HelloParams, ServerMessage, PORT_RESERVATION_TTL,
 };
 
 /// Information about a reserved port for a client.
@@ -84,9 +83,9 @@ impl Server {
     }
 
     /// Start the server, listening for new connections.
-    pub async fn listen(self) -> Result<()> {
+    pub async fn listen(self, control_port: u16) -> Result<()> {
         let this = Arc::new(self);
-        let listener = TcpListener::bind((this.bind_addr, CONTROL_PORT)).await?;
+        let listener = TcpListener::bind((this.bind_addr, control_port)).await?;
         info!(addr = ?this.bind_addr, "server listening");
 
         // Spawn reservation cleanup task

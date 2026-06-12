@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use crate::auth::Authenticator;
 use crate::shared::{
-    ClientId, ClientMessage, Delimited, HelloExtParams, HelloParams, ServerMessage, CONTROL_PORT,
+    ClientId, ClientMessage, Delimited, HelloExtParams, HelloParams, ServerMessage,
     MAX_RECONNECT_ATTEMPTS, NETWORK_TIMEOUT, RECONNECT_INITIAL_DELAY, RECONNECT_MAX_DELAY,
 };
 
@@ -26,6 +26,7 @@ struct ProxyConfig {
     local_host: String,
     local_port: u16,
     auth: Option<Authenticator>,
+    control_port: u16,
 }
 
 /// State structure for the client.
@@ -75,6 +76,7 @@ impl Client {
         to: &str,
         port: u16,
         secret: Option<&str>,
+        control_port: u16,
     ) -> Result<Self> {
         let client_id = crate::shared::generate_client_id();
         let mut client = Client {
@@ -83,6 +85,7 @@ impl Client {
                 local_host: local_host.to_string(),
                 local_port,
                 auth: secret.map(Authenticator::new),
+                control_port,
             },
             remote_port: 0,
             client_id,
@@ -106,7 +109,8 @@ impl Client {
 
     /// Connect to server with extended Hello.
     async fn connect(&self, preferred_port: u16) -> Result<ActiveConnection> {
-        let mut stream = Delimited::new(connect_with_timeout(&self.config.to, CONTROL_PORT).await?);
+        let mut stream =
+            Delimited::new(connect_with_timeout(&self.config.to, self.config.control_port).await?);
 
         if let Some(auth) = &self.config.auth {
             auth.client_handshake(&mut stream).await?;
@@ -266,7 +270,7 @@ impl Client {
 
 /// Handle a proxy connection.
 async fn handle_proxy_connection(cfg: &ProxyConfig, id: Uuid) -> Result<()> {
-    let mut remote_conn = Delimited::new(connect_with_timeout(&cfg.to, CONTROL_PORT).await?);
+    let mut remote_conn = Delimited::new(connect_with_timeout(&cfg.to, cfg.control_port).await?);
     if let Some(auth) = &cfg.auth {
         auth.client_handshake(&mut remote_conn).await?;
     }
