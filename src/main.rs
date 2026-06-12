@@ -252,16 +252,35 @@ async fn run_colab_setup(
         println!("  ⚠️ apt-get failed, trying direct install...");
     }
 
-    // 2. Configure SSH
+    // 2. Generate SSH host keys (required on fresh Colab instances)
+    println!("🔑 Generating SSH host keys...");
+    StdCommand::new("sh")
+        .arg("-c")
+        .arg(
+            "ssh-keygen -A 2>/dev/null; \
+             if [ ! -f /etc/ssh/ssh_host_ed25519_key ]; then \
+               ssh-keygen -t ed25519 -f /etc/ssh/ssh_host_ed25519_key -N '' -q; \
+             fi; \
+             if [ ! -f /etc/ssh/ssh_host_rsa_key ]; then \
+               ssh-keygen -t rsa -b 2048 -f /etc/ssh/ssh_host_rsa_key -N '' -q; \
+             fi",
+        )
+        .status()?;
+
+    // 3. Configure SSH
     println!("⚙️  Configuring SSH server...");
     StdCommand::new("sh")
         .arg("-c")
         .arg(
             "mkdir -p /var/run/sshd && \
-             echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config && \
-             echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config && \
-             echo 'ClientAliveInterval 120' >> /etc/ssh/sshd_config && \
-             echo 'ClientAliveCountMax 3' >> /etc/ssh/sshd_config",
+             grep -q 'PermitRootLogin yes' /etc/ssh/sshd_config || \
+               echo 'PermitRootLogin yes' >> /etc/ssh/sshd_config; \
+             grep -q 'PasswordAuthentication yes' /etc/ssh/sshd_config || \
+               echo 'PasswordAuthentication yes' >> /etc/ssh/sshd_config; \
+             grep -q 'ClientAliveInterval 120' /etc/ssh/sshd_config || \
+               echo 'ClientAliveInterval 120' >> /etc/ssh/sshd_config; \
+             grep -q 'ClientAliveCountMax 3' /etc/ssh/sshd_config || \
+               echo 'ClientAliveCountMax 3' >> /etc/ssh/sshd_config",
         )
         .status()?;
 
