@@ -78,6 +78,36 @@ enum Command {
         /// IP address where tunnels will listen on, defaults to --bind-addr.
         #[clap(long)]
         bind_tunnels: Option<IpAddr>,
+
+        /// Allowed client IPs (CIDR or single IP, comma-separated).
+        /// If set, only these IPs can connect.
+        #[clap(long, env = "BORE_ALLOW_IP", value_delimiter = ',')]
+        allow_ip: Vec<String>,
+
+        /// Blocked client IPs (CIDR or single IP, comma-separated).
+        /// Takes priority over --allow-ip.
+        #[clap(long, env = "BORE_BLOCK_IP", value_delimiter = ',')]
+        block_ip: Vec<String>,
+
+        /// Maximum concurrent connections (0 = unlimited).
+        #[clap(long, default_value_t = 1000, env = "BORE_MAX_CONNECTIONS")]
+        max_connections: usize,
+
+        /// Maximum concurrent connections per IP (0 = unlimited).
+        #[clap(long, default_value_t = 20, env = "BORE_MAX_PER_IP")]
+        max_per_ip: usize,
+
+        /// Max auth failures before IP lockout (0 = no lockout).
+        #[clap(long, default_value_t = 5, env = "BORE_AUTH_MAX_FAILURES")]
+        auth_max_failures: u32,
+
+        /// Auth lockout duration in seconds.
+        #[clap(long, default_value_t = 300, env = "BORE_AUTH_LOCKOUT_SECS")]
+        auth_lockout_secs: u64,
+
+        /// Path to write JSON audit log file.
+        #[clap(long, env = "BORE_AUDIT_LOG")]
+        audit_log: Option<String>,
     },
 
     /// 🔧 Auto-setup SSH tunnel on Google Colab.
@@ -175,6 +205,13 @@ async fn run(command: Command) -> Result<()> {
             secret,
             bind_addr,
             bind_tunnels,
+            allow_ip,
+            block_ip,
+            max_connections,
+            max_per_ip,
+            auth_max_failures,
+            auth_lockout_secs,
+            audit_log,
         } => {
             let port_range = min_port..=max_port;
             if port_range.is_empty() {
@@ -185,6 +222,70 @@ async fn run(command: Command) -> Result<()> {
             let mut server = Server::new(port_range, secret.as_deref());
             server.set_bind_addr(bind_addr);
             server.set_bind_tunnels(bind_tunnels.unwrap_or(bind_addr));
+
+            // Configure security
+            use bore_cli::auth::{AuthFailureTracker, BruteForceConfig};
+            use bore_cli::security::connection_guard::ConnectionLimitConfig;
+            use bore_cli::security::ip_filter::IpFilter;
+            use bore_cli::security::rate_limiter::{RateLimitConfig, RateLimiter};
+
+            let mut ip_filter = IpFilter::new();
+            if !allow_ip.is_empty() {
+                if let Err(err) = ip_filter.extend_allowlist(&allow_ip) {
+                    Args::command()
+                        .error(ErrorKind::InvalidValue, format!("invalid --allow-ip: {err}"))
+                        .exit();
+                }
+            }
+            if !block_ip.is_empty() {
+                if let Err(err) = ip_filter.extend_blocklist(&block_ip) {
+                    Args::command()
+                        .error(ErrorKind::InvalidValue, format!("invalid --block-ip: {err}"))
+                        .exit();
+                }
+            }
+
+            let (allow_count, block_count) = ip_filter.rule_count();
+            if allow_count > 0 || block_count > 0 {
+                println!("🔒 IP filter: {} allow rules, {} block rules", allow_count, block_count);
+            }
+
+            let conn_config = ConnectionLimitConfig {
+                max_total: max_connections,
+                max_per_ip,
+            };
+
+            let auth_tracker = if auth_max_failures > 0 {
+                Some(AuthFailureTracker::new(BruteForceConfig {
+                    max_failures: auth_max_failures,
+                    lockout_duration_secs: auth_lockout_secs,
+                }))
+            } else {
+                None
+            };
+
+            let has_audit = audit_log.is_some();
+            let has_auth_tracker = auth_tracker.is_some();
+
+            let security = bore_cli::server::SecurityConfig {
+                ip_filter,
+                rate_limiter: Some(RateLimiter::new(RateLimitConfig::default())),
+                connection_limiter: bore_cli::security::connection_guard::ConnectionLimiter::new(conn_config),
+                auth_tracker,
+                audit_log_path: audit_log.map(std::path::PathBuf::from),
+                io_timeout: std::time::Duration::from_secs(300),
+            };
+
+            if has_audit {
+                println!("📋 Audit logging enabled");
+            }
+            if has_auth_tracker {
+                println!("🛡️  Brute-force protection: max {} failures, {}s lockout",
+                    auth_max_failures, auth_lockout_secs);
+            }
+            println!("🔗 Connection limits: {} total, {} per-IP", max_connections, max_per_ip);
+
+            server.set_security(security);
             server.listen(port).await?;
         }
         Command::Colab {
